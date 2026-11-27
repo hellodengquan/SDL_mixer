@@ -2113,6 +2113,11 @@ extern SDL_DECLSPEC bool SDLCALL MIX_StopTag(MIX_Mixer *mixer, const char *tag, 
  * will not fire if paused, but it won't change state by default, generate
  * audio, or generally make progress, until it is resumed.
  *
+ * Pausing a specific track is independent of pausing all tracks at once with
+ * MIX_PauseAllTracks(): the two requests stack, so a track paused through
+ * both paths stays paused until both MIX_ResumeTrack() (or MIX_ResumeTag())
+ * and MIX_ResumeAllTracks() have been called.
+ *
  * It is legal to pause a track that's in any state (playing, already paused,
  * or stopped). Unless the track is currently playing, pausing does nothing,
  * and returns true. A false return is only used to signal errors here (such
@@ -2139,6 +2144,12 @@ extern SDL_DECLSPEC bool SDLCALL MIX_PauseTrack(MIX_Track *track);
  *
  * This function makes all tracks on the specified mixer that are currently
  * playing move to a paused state. They can later be resumed.
+ *
+ * This mixer-wide pause is independent of pausing specific tracks with
+ * MIX_PauseTrack() or MIX_PauseTag(): the two requests stack, so a track
+ * that was already paused individually stays paused when
+ * MIX_ResumeAllTracks() is called, until its individual pause is also
+ * resumed.
  *
  * \param mixer the mixer on which to pause all tracks.
  * \returns true on success, false on error; call SDL_GetError() for details.
@@ -2192,6 +2203,10 @@ extern SDL_DECLSPEC bool SDLCALL MIX_PauseTag(MIX_Mixer *mixer, const char *tag)
  * returns true. A false return is only used to signal errors here (such as
  * MIX_Init not being called or `track` being NULL).
  *
+ * This only lifts a pause requested through MIX_PauseTrack() or
+ * MIX_PauseTag(); a track that is also paused by MIX_PauseAllTracks() will
+ * not make progress until MIX_ResumeAllTracks() is called as well.
+ *
  * \param track the track to resume.
  * \returns true if the track has resumed, false on error; call SDL_GetError()
  *          for details.
@@ -2213,6 +2228,11 @@ extern SDL_DECLSPEC bool SDLCALL MIX_ResumeTrack(MIX_Track *track);
  *
  * This function makes all tracks on the specified mixer that are currently
  * paused move to a playing state.
+ *
+ * This only lifts the mixer-wide pause requested through MIX_PauseAllTracks();
+ * tracks that were also paused individually with MIX_PauseTrack() or
+ * MIX_PauseTag() remain paused at their current position until that pause is
+ * resumed, too.
  *
  * \param mixer the mixer on which to resume all tracks.
  * \returns true on success, false on error; call SDL_GetError() for details.

@@ -114,7 +114,6 @@ typedef struct MIX_Decoder
 typedef enum MIX_TrackState
 {
     MIX_STATE_STOPPED,
-    MIX_STATE_PAUSED,
     MIX_STATE_PLAYING
 } MIX_TrackState;
 
@@ -157,7 +156,9 @@ struct MIX_Track
     void *decoder_userdata;  // MIX_Decoder-specific data for this run, if any.
     SDL_AudioSpec output_spec;  // processed data we send to SDL is in this format.
     SDL_AudioStream *output_stream;  // the stream that is bound to the audio device.
-    MIX_TrackState state;  // playing, paused, stopped.
+    MIX_TrackState state;  // playing or stopped.
+    bool paused_by_user;  // true if paused directly (MIX_PauseTrack or MIX_PauseTag). Independent of paused_by_mixer, so the two pause requests stack.
+    bool paused_by_mixer;  // true if paused by a mixer-wide pause (MIX_PauseAllTracks). Independent of paused_by_user, so the two pause requests stack.
     Uint64 position;   // sample frames played from start of file.
     Sint64 silence_frames;  // number of frames of silence to mix at the end of the track.
     Sint64 max_frame;   // consider audio at EOF at this many sample frame position.

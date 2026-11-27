@@ -224,6 +224,8 @@ static void TrackStopped(MIX_Track *track)
 {
     SDL_assert(track->state != MIX_STATE_STOPPED);  // shouldn't be already stopped at this point.
     track->state = MIX_STATE_STOPPED;
+    track->paused_by_user = false;  // a stopped track is not paused; drop any pending pause requests.
+    track->paused_by_mixer = false;
     if (track->stopped_callback) {
         track->stopped_callback(track->stopped_callback_userdata, track);
     }
@@ -326,6 +328,16 @@ static int FillSilenceFrames(MIX_Track *track, void *buffer, int channels, int b
     return br;
 }
 
+// this assumes LockTrack(track) was called before this.
+// A track is paused if _any_ pause request is still in effect: the app can
+// pause a single track (MIX_PauseTrack/MIX_PauseTag) and independently pause
+// everything at once (MIX_PauseAllTracks); both must be lifted before the
+// track makes progress again.
+static bool TrackIsPaused(const MIX_Track *track)
+{
+    return track->paused_by_user || track->paused_by_mixer;
+}
+
 // This is called every time we try to pull more from a track's output_stream.
 // We generate more audio here on-demand, either from a decoder, or pulling
 // from another audio stream.
@@ -337,7 +349,7 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
 
     if (additional_amount == 0) {
         return;  // don't need to generate more audio yet.
-    } else if (track->state != MIX_STATE_PLAYING) {
+    } else if ((track->state != MIX_STATE_PLAYING) || TrackIsPaused(track)) {
         return;  // paused or stopped, don't make progress.
     }
 
@@ -2323,6 +2335,8 @@ bool MIX_PlayTrack(MIX_Track *track, SDL_PropertiesID options)
     track->fade_start_gain = fade_start_gain;
     track->silence_frames = (append_silence_frames > 0) ? -append_silence_frames : 0;  // negative means "there is still actual audio data to play", positive means "we're done with actual data, feed silence now." Zero means no silence (left) to feed.
     track->state = MIX_STATE_PLAYING;
+    track->paused_by_user = false;  // explicit (re)starts begin unpaused.
+    track->paused_by_mixer = false;
     track->position = start_pos;
     track->halt_when_exhausted = halt_when_exhausted;
 
@@ -2482,11 +2496,17 @@ bool MIX_StopTag(MIX_Mixer *mixer, const char *tag, Sint64 fade_out_ms)
     return true;
 }
 
-static void PauseTrack(MIX_Track *track)
+// Pause requests come from two independent sources and stack: pausing a
+// specific track (MIX_PauseTrack/MIX_PauseTag) sets paused_by_user, while a
+// mixer-wide pause (MIX_PauseAllTracks) sets paused_by_mixer. Resuming one
+// source must not lift a pause requested through the other.
+static void PauseTrack(MIX_Track *track, bool mixer_pause)
 {
     LockTrack(track);
-    if (track->state == MIX_STATE_PLAYING) {
-        track->state = MIX_STATE_PAUSED;
+    if (mixer_pause) {
+        track->paused_by_mixer = true;
+    } else {
+        track->paused_by_user = true;
     }
     UnlockTrack(track);
 }
@@ -2496,7 +2516,7 @@ bool MIX_PauseTrack(MIX_Track *track)
     if (!CheckTrackParam(track)) {
         return false;
     }
-    PauseTrack(track);
+    PauseTrack(track, false);
     return true;
 }
 
@@ -2509,7 +2529,7 @@ bool MIX_PauseAllTracks(MIX_Mixer *mixer)
     LockMixer(mixer);  // lock the mixer so all tracks pause at the same time.
 
     for (MIX_Track *track = mixer->all_tracks; track != NULL; track = track->next) {
-        PauseTrack(track);
+        PauseTrack(track, true);
     }
 
     UnlockMixer(mixer);
@@ -2533,7 +2553,7 @@ bool MIX_PauseTag(MIX_Mixer *mixer, const char *tag)
 
     const size_t total = list->num_tracks;
     for (size_t i = 0; i < total; i++) {
-        PauseTrack(list->tracks[i]);
+        PauseTrack(list->tracks[i], false);
     }
 
     SDL_UnlockRWLock(list->rwlock);
@@ -2542,11 +2562,13 @@ bool MIX_PauseTag(MIX_Mixer *mixer, const char *tag)
     return true;
 }
 
-static void ResumeTrack(MIX_Track *track)
+static void ResumeTrack(MIX_Track *track, bool mixer_pause)
 {
     LockTrack(track);
-    if (track->state == MIX_STATE_PAUSED) {
-        track->state = MIX_STATE_PLAYING;
+    if (mixer_pause) {
+        track->paused_by_mixer = false;
+    } else {
+        track->paused_by_user = false;
     }
     UnlockTrack(track);
 }
@@ -2556,7 +2578,7 @@ bool MIX_ResumeTrack(MIX_Track *track)
     if (!CheckTrackParam(track)) {
         return false;
     }
-    ResumeTrack(track);
+    ResumeTrack(track, false);
     return true;
 }
 
@@ -2569,7 +2591,7 @@ bool MIX_ResumeAllTracks(MIX_Mixer *mixer)
     LockMixer(mixer);  // lock the mixer so all tracks resume at the same time.
 
     for (MIX_Track *track = mixer->all_tracks; track != NULL; track = track->next) {
-        ResumeTrack(track);
+        ResumeTrack(track, true);
     }
 
     UnlockMixer(mixer);
@@ -2592,7 +2614,7 @@ bool MIX_ResumeTag(MIX_Mixer *mixer, const char *tag)
 
     const size_t total = list->num_tracks;
     for (size_t i = 0; i < total; i++) {
-        ResumeTrack(list->tracks[i]);
+        ResumeTrack(list->tracks[i], false);
     }
 
     SDL_UnlockRWLock(list->rwlock);
@@ -2607,7 +2629,7 @@ bool MIX_TrackPlaying(MIX_Track *track)
         return false;
     }
     LockTrack(track);
-    const bool retval = (track->state == MIX_STATE_PLAYING);
+    const bool retval = (track->state == MIX_STATE_PLAYING) && !TrackIsPaused(track);
     UnlockTrack(track);
     return retval;
 }
@@ -2619,7 +2641,7 @@ bool MIX_TrackPaused(MIX_Track *track)
         return false;
     }
     LockTrack(track);
-    const bool retval = (track->state == MIX_STATE_PAUSED);
+    const bool retval = (track->state != MIX_STATE_STOPPED) && TrackIsPaused(track);
     UnlockTrack(track);
     return retval;
 }
