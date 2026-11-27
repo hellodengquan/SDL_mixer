@@ -159,11 +159,13 @@ struct MIX_Track
     SDL_AudioStream *output_stream;  // the stream that is bound to the audio device.
     MIX_TrackState state;  // playing, paused, stopped.
     Uint64 position;   // sample frames played from start of file.
+    Uint64 output_frames;  // total sample frames mixed to the output since playback started; never rewinds on a loop seek, so limits and fades keep working across loop points.
     Sint64 silence_frames;  // number of frames of silence to mix at the end of the track.
     Sint64 max_frame;   // consider audio at EOF at this many sample frame position.
     bool fire_and_forget;  // true if this is a MIX_Track managed internally for fire-and-forget playback.
     Sint64 total_fade_frames;  // fade in or out for this many sample frames.
     Sint64 fade_frames;  // remaining frames to fade.
+    Sint64 fade_end_frame;  // output_frames at which a fade-out reaches silence (-1 when not fading out).
     int fade_direction;  // -1: fade out  0: don't fade  1: fade in
     float fade_start_gain;  // between 0.0f and 1.0f. Fade with this volume as the starting point (fade-in only).
     int loops_remaining;  // seek to loop_start and continue this many more times at end of input. Negative to loop forever.

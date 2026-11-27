@@ -187,7 +187,9 @@ static bool SDLCALL OPUS_init_audio(SDL_IOStream *io, SDL_AudioSpec *spec, SDL_P
     opus.op_free(of);  // done with this instance. Tracks will maintain their own OggOpusFile object.
 
     if (adata->loop.active) {
-        *duration_frames = (adata->loop.count < 0) ? MIX_DURATION_INFINITE : (full_length * adata->loop.count);
+        // Expanded length is the intro once, the loop body once per iteration, then the tail:
+        //  multiplying the whole file length by the iteration count skips the intro/tail and reports the wrong duration.
+        *duration_frames = (adata->loop.count < 0) ? MIX_DURATION_INFINITE : (full_length + (adata->loop.len * (adata->loop.count - 1)));
     } else {
         *duration_frames = full_length;
     }

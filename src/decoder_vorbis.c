@@ -225,7 +225,9 @@ static bool SDLCALL VORBIS_init_audio(SDL_IOStream *io, SDL_AudioSpec *spec, SDL
     vorbis.ov_clear(&vf);  // done with this instance. Tracks will maintain their own OggVorbis_File object.
 
     if (adata->loop.active) {
-        *duration_frames = (adata->loop.count < 0) ? MIX_DURATION_INFINITE : (full_length * adata->loop.count);
+        // Expanded length is the intro once, the loop body once per iteration, then the tail:
+        //  multiplying the whole file length by the iteration count skips the intro/tail and reports the wrong duration.
+        *duration_frames = (adata->loop.count < 0) ? MIX_DURATION_INFINITE : (full_length + (adata->loop.len * (adata->loop.count - 1)));
     } else {
         *duration_frames = full_length;
     }

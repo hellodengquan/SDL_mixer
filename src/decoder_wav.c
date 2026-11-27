@@ -1608,6 +1608,7 @@ static bool SDLCALL WAV_init_track(void *audio_userdata, SDL_IOStream *io, const
 }
 
 static bool SDLCALL WAV_seek(void *track_userdata, Uint64 frame);
+static bool WAV_seek_in_block(WAV_TrackData *tdata, const WAVSeekBlock *seekblock, Uint64 local_frame, Uint64 iteration);
 
 static bool SDLCALL WAV_decode(void *track_userdata, SDL_AudioStream *stream)
 {
@@ -1638,11 +1639,13 @@ static bool SDLCALL WAV_decode(void *track_userdata, SDL_AudioStream *stream)
         }
 
         if (should_loop) {
-            const Uint64 nextframe = ((Uint64) seekblock->frame_start) + ( ((Uint64) seekblock->num_frames) * ((Uint64) tdata->current_iteration) );
+            // Jump back to frame zero of this seekblock for the next iteration.
+            // WAV_seek() takes a global logical frame and recomputes the iteration
+            //  from it, which can't express "replay this same block"; position the
+            //  input directly within the block instead so no iterations or audio
+            //  after the loop get skipped.
             const Sint64 current_iteration = tdata->current_iteration;
-            //SDL_Log("Moving back to the start of seekblock for next iteration!");
-            //SDL_Log("Loop seek to frame=%d byte=%d", (int) nextframe, (int) seekblock->seek_position);
-            if (!WAV_seek(tdata, nextframe)) {
+            if (!WAV_seek_in_block(tdata, seekblock, 0, (Uint64) current_iteration)) {
                 //SDL_Log("SEEK FAILED");
                 return false;
             }
@@ -1714,6 +1717,55 @@ static bool FindWAVSeekBlock(const WAVSeekBlock *seekblocks, int num_seekblocks,
     return SDL_SetError("Seek past end of file");
 }
 
+// Position the input at `local_frame` (zero-based) within an already-resolved
+// seekblock, and set the track's iteration state to match. This does no global
+// timeline math, so it is safe to use for jumping back to the start of a loop,
+// where the seekblock is known but the global logical position is far ahead.
+static bool WAV_seek_in_block(WAV_TrackData *tdata, const WAVSeekBlock *seekblock, Uint64 local_frame, Uint64 iteration)
+{
+    const WAV_AudioData *adata = tdata->adata;
+
+    SDL_assert(local_frame < (Uint64) seekblock->num_frames);
+    SDL_assert((seekblock->iterations < 0) || (iteration < (Uint64) seekblock->iterations));
+
+    if (IsADPCM(adata->encoding)) {
+        const Sint64 dest_offset = ((Sint64)(local_frame / adata->adpcm_info.samplesperblock)) * adata->adpcm_info.blocksize;  // the start of the correct ADPCM block within this seekblock.
+        const Sint64 destpos = seekblock->seek_position + dest_offset;  // seek_position is aligned to the start of an ADPCM block.
+        SDL_assert(destpos >= adata->start);  // the caller should have made sure we're in the range.
+        SDL_assert(destpos <= adata->stop);
+        if (SDL_SeekIO(tdata->io, destpos, SDL_IO_SEEK_SET) < 0) {
+            return false;
+        }
+
+        tdata->adpcm_state.output.pos = tdata->adpcm_state.output.read = 0;  // reset this for the new block.
+
+        // We're at the start of the right ADPCM block now; decode and throw away until we hit the exact frame we want to seek to.
+        int remainder = ((int)(local_frame % adata->adpcm_info.samplesperblock)) * adata->decoded_framesize;
+        while (remainder > 0) {
+            Uint8 buffer[1024];
+            const int br = adata->fetch(tdata, buffer, SDL_min(remainder, (int)sizeof(buffer)));
+            if (br <= 0) {
+                return false;
+            }
+            remainder -= br;
+        }
+    } else {
+        const Sint64 dest_offset = (Sint64)local_frame * adata->framesize;
+        const Sint64 destpos = seekblock->seek_position + dest_offset;  // seek_position is aligned to start of a sample frame.
+        SDL_assert(destpos >= adata->start);  // the caller should have made sure we're in the range.
+        SDL_assert(destpos <= adata->stop);
+        if (SDL_SeekIO(tdata->io, destpos, SDL_IO_SEEK_SET) < 0) {
+            return false;
+        }
+    }
+
+    tdata->seekblock = seekblock;
+    tdata->current_iteration = iteration;
+    tdata->current_iteration_frames = local_frame;
+
+    return true;
+}
+
 static bool SDLCALL WAV_seek(void *track_userdata, Uint64 frame)
 {
     WAV_TrackData *tdata = (WAV_TrackData *) track_userdata;
@@ -1733,48 +1785,9 @@ static bool SDLCALL WAV_seek(void *track_userdata, Uint64 frame)
     const Uint64 current_iteration = (seekblock->iterations < 0) ? 0 : (frame / seekblock->num_frames);
     const Uint64 current_iteration_frames = (frame % seekblock->num_frames);
 
-    SDL_assert((seekblock->iterations < 0) || (current_iteration < (Uint64) seekblock->iterations));
-
     // Deal with loop iterations, offset by the modulus of total frames in the loop; frame_start should have already
     //  dealt with iterations, so this shouldn't matter how many iterations there are or if it's an infinite loop.
-    frame = current_iteration_frames;
-
-    if (IsADPCM(adata->encoding)) {
-        const Sint64 dest_offset = ((Sint64)(frame / adata->adpcm_info.samplesperblock)) * adata->adpcm_info.blocksize;  // the start of the correct ADPCM block within this seekblock.
-        const Sint64 destpos = seekblock->seek_position + dest_offset;  // seek_position is aligned to the start of an ADPCM block.
-        SDL_assert(destpos >= adata->start);  // FindWAVSeekBlock should have made sure we're in the range.
-        SDL_assert(destpos <= adata->stop);
-        if (SDL_SeekIO(tdata->io, destpos, SDL_IO_SEEK_SET) < 0) {
-            return false;
-        }
-
-        tdata->adpcm_state.output.pos = tdata->adpcm_state.output.read = 0;  // reset this for the new block.
-
-        // We're at the start of the right ADPCM block now; decode and throw away until we hit the exact frame we want to seek to.
-        int remainder = ((int)(frame % adata->adpcm_info.samplesperblock)) * adata->decoded_framesize;
-        while (remainder > 0) {
-            Uint8 buffer[1024];
-            const int br = adata->fetch(tdata, buffer, SDL_min(remainder, (int)sizeof(buffer)));
-            if (br <= 0) {
-                return false;
-            }
-            remainder -= br;
-        }
-    } else {
-        const Sint64 dest_offset = (Sint64)frame * adata->framesize;
-        const Sint64 destpos = seekblock->seek_position + dest_offset;  // seek_position is aligned to start of a sample frame.
-        SDL_assert(destpos >= adata->start);  // FindWAVSeekBlock should have made sure we're in the range.
-        SDL_assert(destpos <= adata->stop);
-        if (SDL_SeekIO(tdata->io, destpos, SDL_IO_SEEK_SET) < 0) {
-            return false;
-        }
-    }
-
-    tdata->seekblock = seekblock;
-    tdata->current_iteration = current_iteration;
-    tdata->current_iteration_frames = current_iteration_frames;
-
-    return true;
+    return WAV_seek_in_block(tdata, seekblock, current_iteration_frames, current_iteration);
 }
 
 static void SDLCALL WAV_quit_track(void *track_userdata)

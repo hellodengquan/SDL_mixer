@@ -184,7 +184,9 @@ static bool SDLCALL DRFLAC_init_audio(SDL_IOStream *io, SDL_AudioSpec *spec, SDL
     if (decoder->totalPCMFrameCount == 0) {
         *duration_frames = MIX_DURATION_UNKNOWN;
     } else if (adata->loop.active) {
-        *duration_frames = (adata->loop.count < 0) ? MIX_DURATION_INFINITE : ((Sint64)decoder->totalPCMFrameCount * adata->loop.count);
+        // Expanded length is the intro once, the loop body once per iteration, then the tail:
+        //  multiplying the whole file length by the iteration count skips the intro/tail and reports the wrong duration.
+        *duration_frames = (adata->loop.count < 0) ? MIX_DURATION_INFINITE : ((Sint64)decoder->totalPCMFrameCount + (adata->loop.len * (adata->loop.count - 1)));
     } else {
         *duration_frames = decoder->totalPCMFrameCount;
     }

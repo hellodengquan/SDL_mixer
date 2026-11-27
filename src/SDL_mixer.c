@@ -396,13 +396,16 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
             //  and finish callbacks that restart the track.
 
             // if this would put us past the end of maxframes, or a fadeout, clamp br and set end_of_audio=true so we can do looping, etc.
+            // Limits are measured against the total number of frames mixed to the output, which advances even across loop seeks;
+            //  track->position rewinds to loop_start on each loop, so basing these checks on it would reset the budget at every
+            //  loop point and let a "limited" or fading track run far past its requested end.
             Sint64 maxpos = -1;
             if (track->max_frame >= 0) {
                 maxpos = track->max_frame;
             }
             if (track->fade_direction < 0) {
-                const Sint64 maxfadepos = (Sint64) (track->position + track->fade_frames);
-                if ((maxpos < 0) || (maxfadepos < maxpos)) {
+                const Sint64 maxfadepos = track->fade_end_frame;
+                if ((maxfadepos >= 0) && ((maxpos < 0) || (maxfadepos < maxpos))) {
                     maxpos = maxfadepos;
                 }
             }
@@ -411,7 +414,7 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
 
             int frames_read = br / (sizeof (float) * raw_channels);
             if (maxpos >= 0) {
-                const Sint64 newpos = (Sint64)(track->position + frames_read);
+                const Sint64 newpos = (Sint64)(track->output_frames + frames_read);
                 if (newpos >= maxpos) {  // we read past the end of the fade out or maxframes, we need to clamp.
                     br -= (int)(((newpos - maxpos) * raw_channels) * sizeof(float));
                     if (br < 0) {
@@ -435,6 +438,7 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
             SDL_PutAudioStreamData(stream, pcm, put_bytes);
 
             track->position += frames_read;
+            track->output_frames += frames_read;
             bytes_remaining -= put_bytes;
         }
 
@@ -445,6 +449,14 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
                 SDL_ClearAudioStream(track->input_stream);   // make sure that any extra buffered input is removed.
             }
             bool track_stopped = false;
+            if ((track->max_frame >= 0) && ((Sint64) track->output_frames >= track->max_frame)) {
+                // We stopped because the app capped how much audio may be mixed (or a fade-out reached silence),
+                //  not because the input ran dry. That limit is on total output, so honor it as a hard stop and
+                //  don't jump back to the loop point for another iteration.
+                track->loops_remaining = 0;
+                track->fade_direction = 0;
+                track->fade_frames = 0;
+            }
             if (track->loops_remaining == 0) {
                 if (track->silence_frames < 0) {
                     track->silence_frames = -track->silence_frames;  // time to start appending silence.
@@ -1435,6 +1447,7 @@ MIX_Track *MIX_CreateTrack(MIX_Mixer *mixer)
         return NULL;
     }
     SDL_zerop(track);
+    track->fade_end_frame = -1;
 
     track->tags = SDL_CreateProperties();
     if (!track->tags) {
@@ -1668,6 +1681,8 @@ static bool MIX_SetTrackAudio_internal(MIX_Track *track, MIX_Audio *audio, SDL_I
                 track->input_stream = track->internal_stream;
                 SDL_ClearAudioStream(track->input_stream);   // make sure that any extra buffered input from before is removed.
                 track->position = 0;
+                track->output_frames = 0;
+                track->fade_end_frame = -1;
                 track->io = io;
                 track->closeio = closeio;
             }
@@ -1743,6 +1758,8 @@ bool MIX_SetTrackAudioStream(MIX_Track *track, SDL_AudioStream *stream)
 
     track->input_stream = stream;
     track->position = 0;
+    track->output_frames = 0;
+    track->fade_end_frame = -1;
     UnlockTrack(track);
 
     return true;
@@ -2062,6 +2079,7 @@ bool MIX_SetTrackPlaybackPosition(MIX_Track *track, Sint64 frames)
         if (retval) {
             SDL_ClearAudioStream(track->input_stream);   // make sure that any extra buffered input from before the seek is removed.
             track->position = (Uint64) frames;
+            track->output_frames = (Uint64) frames;  // keep limits and fades anchored to the new playback point.
         }
     }
     UnlockTrack(track);
@@ -2324,6 +2342,8 @@ bool MIX_PlayTrack(MIX_Track *track, SDL_PropertiesID options)
     track->silence_frames = (append_silence_frames > 0) ? -append_silence_frames : 0;  // negative means "there is still actual audio data to play", positive means "we're done with actual data, feed silence now." Zero means no silence (left) to feed.
     track->state = MIX_STATE_PLAYING;
     track->position = start_pos;
+    track->output_frames = 0;  // a fresh playback starts its own monotonic output timeline.
+    track->fade_end_frame = -1;
     track->halt_when_exhausted = halt_when_exhausted;
 
     UnlockTrack(track);
@@ -2415,6 +2435,9 @@ static void StopTrack(MIX_Track *track, Sint64 fade_out_frames)
             track->fade_frames = fade_out_frames;
             track->fade_direction = -1;
             track->fade_start_gain = 0.0f;  // only used for fade-ins.
+            // Pin the fade to an absolute point on the monotonic output timeline so a loop
+            //  seek partway through the fade doesn't push the silence point further away.
+            track->fade_end_frame = (Sint64) track->output_frames + fade_out_frames;
         }
     }
     UnlockTrack(track);
