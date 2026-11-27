@@ -31,10 +31,26 @@ endfunction()
 add_sdl_mixer_test_executable(testaudiodecoder testaudiodecoder.c)
 add_sdl_mixer_test_executable(testmixer testmixer.c)
 add_sdl_mixer_test_executable(testspatialization testspatialization.c)
+add_sdl_mixer_test_executable(testwavclip testwavclip.c)
+
+# Headless integration test: decode WAV clips through the mixer into memory.
+# The fixtures live in test/wavclip; run with the project root as working dir
+# so the default relative path resolves, and pass the absolute directory so
+# the test is location-independent when registered with CTest.
+add_test(
+    NAME testwavclip
+    COMMAND testwavclip "${CMAKE_CURRENT_SOURCE_DIR}/wavclip"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
 
 if(SDLMIXER_TESTS_INSTALL)
     install(
         FILES ${RESOURCE_FILES}
         DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/installed-tests/${PROJECT_NAME}"
+    )
+    install(
+        DIRECTORY wavclip
+        DESTINATION "${CMAKE_INSTALL_LIBEXECDIR}/installed-tests/${PROJECT_NAME}"
+        FILES_MATCHING PATTERN "*.wav"
     )
 endif()

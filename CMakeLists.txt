@@ -1239,6 +1239,7 @@ if(SDLMIXER_INSTALL)
 endif()
 
 if(SDLMIXER_TESTS)
+  enable_testing()
   add_subdirectory(test)
 endif()
 
