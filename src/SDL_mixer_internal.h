@@ -150,6 +150,7 @@ struct MIX_Track
     MIX_IoClamp ioclamp;  // used for MIX_SetTrackAudio and MIX_SetTrackIOStream.
     bool currently_inuse;  // true when we want to delay an app's MIX_DestroyTrack request (they destroyed it from a mixer callback).
     bool destroy_requested;  // true if MIX_DestroyTrack called while the track is actively mixing.
+    bool destroy_deferred;  // true if the track is queued in MIX_Mixer::deferred_destroy_tracks to be freed later.
     bool closeio;  // true if we should close `io` when changing track data.
     bool halt_when_exhausted;  // true if we should stop the track when input runs out.
     SDL_AudioStream *input_stream;  // used for both MIX_SetTrackAudio and MIX_SetTrackAudioStream. Maybe not owned by SDL_mixer!
@@ -181,6 +182,7 @@ struct MIX_Track
     MIX_Track *group_prev;  // double-linked list for the owning group.
     MIX_Track *group_next;
     MIX_Track *fire_and_forget_next;  // linked list for the fire-and-forget pool.
+    MIX_Track *deferred_destroy_next;  // linked list for tracks waiting to be freed.
 };
 
 struct MIX_Group
@@ -204,6 +206,8 @@ struct MIX_Mixer
     MIX_Group *default_group;
     MIX_Track *all_tracks;
     MIX_Track *fire_and_forget_pool;  // these are also listed in all_tracks.
+    MIX_Track *deferred_destroy_tracks;  // tracks destroyed while we were walking a track list; freed once it's safe.
+    int track_walk_count;  // number of track lists we're currently walking that a stopped callback might disturb.
     MIX_Group *all_groups;
     MIX_PostMixCallback postmix_callback;
     void *postmix_callback_userdata;

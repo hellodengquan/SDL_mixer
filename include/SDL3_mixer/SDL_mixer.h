@@ -1124,6 +1124,11 @@ extern SDL_DECLSPEC MIX_Track * SDLCALL MIX_CreateTrack(MIX_Mixer *mixer);
  * mixer thread is not using it; in this scenario, destroying a track and then
  * making futher changes to it is considered undefined behavior.
  *
+ * Destroying a track from its own MIX_TrackStoppedCallback (or while a list of
+ * tracks is being walked, such as during MIX_StopAllTracks()) is legal and
+ * safe: the track is removed from mixing immediately, and its memory is freed
+ * once nothing is still walking over it.
+ *
  * Destroying a NULL MIX_Track is a legal no-op.
  *
  * \param track the track to destroy.
@@ -2848,10 +2853,20 @@ extern SDL_DECLSPEC bool SDLCALL MIX_SetTrackGroup(MIX_Track *track, MIX_Group *
  * ran out of data to mix (and all loops were completed as well), or it was
  * explicitly stopped by the app. Pausing a track will not fire this callback.
  *
+ * This callback fires exactly once per stop; the track's state is already
+ * reported as stopped when it runs (MIX_TrackPlaying() and MIX_TrackPaused()
+ * return false, and MIX_GetTrackRemaining() returns zero), so the app can
+ * query the ended state here.
+ *
  * It is legal to adjust the track, including changing its input and
  * restarting it. If this is done because it ran out of data in the middle of
  * mixing, the mixer will start mixing the new track state in its current run
  * without any gap in the audio.
+ *
+ * It is also legal to release resources from this callback, including calling
+ * MIX_DestroyTrack() on the stopped track and MIX_DestroyAudio() on its input.
+ * Once this callback returns, a track destroyed here will not be mixed again
+ * in the current or any later mixing run.
  *
  * This callback will not fire when a playing track is destroyed.
  *
@@ -2882,6 +2897,11 @@ typedef void (SDLCALL *MIX_TrackStoppedCallback)(void *userdata, MIX_Track *trac
  * restarting it. If this is done because it ran out of data in the middle of
  * mixing, the mixer will start mixing the new track state in its current run
  * without any gap in the audio.
+ *
+ * It is also legal to release resources from this callback, including
+ * destroying the stopped track (and its input MIX_Audio). A track destroyed
+ * from this callback will not be mixed again, in the current mixing run or
+ * any later one.
  *
  * \param track the track to assign this callback to.
  * \param cb the function to call when the track stops. May be NULL.

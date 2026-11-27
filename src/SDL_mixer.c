@@ -113,6 +113,18 @@ static void UnlockMixer(MIX_Mixer *mixer)
     SDL_UnlockAudioStream(mixer->output_stream);
 }
 
+// Forward declarations for the deferred-destroy logic, which track walks use.
+static void DeferDestroyTrack(MIX_Mixer *mixer, MIX_Track *track);
+static void DrainDeferredDestroyTracks(MIX_Mixer *mixer);
+
+// True if the app has asked to destroy `track` and we're holding off on freeing
+//  it. Once this is true, the app has revoked its own resources for the track,
+//  so nothing should touch it besides our own bookkeeping.
+static bool IsTrackDying(const MIX_Track *track)
+{
+    return track->destroy_requested || track->destroy_deferred;
+}
+
 static void LockTrack(MIX_Track *track)
 {
     SDL_assert(track != NULL);
@@ -366,7 +378,8 @@ static void SDLCALL TrackGetCallback(void *userdata, SDL_AudioStream *stream, in
 
     // Calling TrackStopped() might have a stopped_callback that restarts the track, so don't break the loop
     //  for simply being stopped, so we can generate audio without gaps. If not restarted, track->state will no longer be PLAYING.
-    while ((track->state == MIX_STATE_PLAYING) && (bytes_remaining > 0)) {
+    //  (If the callback both restarted and destroyed the track, the destroy wins.)
+    while ((track->state == MIX_STATE_PLAYING) && !IsTrackDying(track) && (bytes_remaining > 0)) {
         bool end_of_audio = false;
         int br = 0;   // bytes read.
 
@@ -578,52 +591,67 @@ static void SDLCALL MixerCallback(void *userdata, SDL_AudioStream *stream, int a
 
         int group_bytes = 0;
         MIX_Track *next_track = NULL;
+        mixer->track_walk_count++;  // stopped callbacks might destroy tracks while we walk this list, so defer any frees.
         for (MIX_Track *track = group->tracks; track; track = next_track) {
             LockTrack(track);
             next_track = track->group_next;  // this won't save you from a callback going totally rogue, but it'll deal with the current track leaving the group.
+
+            // A stopped callback earlier in this walk might have destroyed this
+            //  track already. It's still allocated (the free is deferred), but
+            //  the app has revoked its resources, so leave it alone.
+            if (IsTrackDying(track)) {
+                UnlockTrack(track);
+                continue;
+            }
 
             track->currently_inuse = true;
 
             const int to_be_read = (additional_amount / SDL_AUDIO_FRAMESIZE(mixer->spec)) * SDL_AUDIO_FRAMESIZE(track->output_spec);
             const int br = SDL_GetAudioStreamData(track->output_stream, getbuf, to_be_read);
-            if (br > 0) {
+
+            // A stopped callback can fire from inside GetAudioStreamData and
+            //  ask to destroy the track; if so, the app has already released
+            //  what it cares about and we shouldn't touch this track again.
+            if ((br > 0) && !IsTrackDying(track)) {
                 if (track->cooked_callback) {
                     track->cooked_callback(track->cooked_callback_userdata, track, &track->output_spec, getbuf, br / sizeof (float));
                 }
 
-                switch (track->spatialization_mode) {
-                    case MIX_SPATIALIZATION_NONE:
-                        SDL_assert(track->output_spec.channels == mixer->spec.channels);
-                        MixFloat32Audio(group_mixbuf, getbuf, br, mixer->gain);
-                        group_bytes = SDL_max(group_bytes, br);
-                        break;
+                if (!IsTrackDying(track)) {  // the cooked callback might have destroyed the track, too.
+                    switch (track->spatialization_mode) {
+                        case MIX_SPATIALIZATION_NONE:
+                            SDL_assert(track->output_spec.channels == mixer->spec.channels);
+                            MixFloat32Audio(group_mixbuf, getbuf, br, mixer->gain);
+                            group_bytes = SDL_max(group_bytes, br);
+                            break;
 
-                    case MIX_SPATIALIZATION_3D:
-                        SDL_assert(track->output_spec.channels == 1);
-                        MixSpatializedFloat32Audio(group_mixbuf, getbuf, br / sizeof (float), mixer->spec.channels, track->spatialization_panning, track->spatialization_speakers, mixer->gain);
-                        group_bytes = SDL_max(group_bytes, br * mixer->spec.channels);
-                        break;
+                        case MIX_SPATIALIZATION_3D:
+                            SDL_assert(track->output_spec.channels == 1);
+                            MixSpatializedFloat32Audio(group_mixbuf, getbuf, br / sizeof (float), mixer->spec.channels, track->spatialization_panning, track->spatialization_speakers, mixer->gain);
+                            group_bytes = SDL_max(group_bytes, br * mixer->spec.channels);
+                            break;
 
-                    case MIX_SPATIALIZATION_STEREO:
-                        SDL_assert(track->output_spec.channels == 2);
-                        MixForcedStereoFloat32Audio(group_mixbuf, getbuf, br / (sizeof (float) * 2), mixer->spec.channels, track->spatialization_panning, mixer->gain);
-                        group_bytes = SDL_max(group_bytes, (br / 2) * mixer->spec.channels);
-                        break;
+                        case MIX_SPATIALIZATION_STEREO:
+                            SDL_assert(track->output_spec.channels == 2);
+                            MixForcedStereoFloat32Audio(group_mixbuf, getbuf, br / (sizeof (float) * 2), mixer->spec.channels, track->spatialization_panning, mixer->gain);
+                            group_bytes = SDL_max(group_bytes, (br / 2) * mixer->spec.channels);
+                            break;
 
-                    default:
-                        SDL_assert(!"Unexpected spatialization mode");
-                        break;
+                        default:
+                            SDL_assert(!"Unexpected spatialization mode");
+                            break;
+                    }
                 }
             }
 
             track->currently_inuse = false;
-            const bool destroy_requested = track->destroy_requested;  // save this off just in case, but if the callback destroyed the track, _nothing_ else should touch it once this unlocks.
-            UnlockTrack(track);
-
-            if (destroy_requested) {  // callback asked to destroy the track while we were still using it.
-                MIX_DestroyTrack(track);  // actually kill it now.
+            if (IsTrackDying(track)) {  // callback asked to destroy the track while we were still using it.
+                DeferDestroyTrack(mixer, track);  // kill it once we're done walking this list.
             }
+            UnlockTrack(track);
         }
+        mixer->track_walk_count--;
+        DrainDeferredDestroyTracks(mixer);  // free anything that was destroyed while walking this list.
 
         if (group_bytes > mixer->actual_mixed_bytes) {
             mixer->actual_mixed_bytes = group_bytes;
@@ -892,10 +920,12 @@ void MIX_DestroyMixer(MIX_Mixer *mixer)
     UnlockGlobal();
 
     MIX_StopAllTracks(mixer, 0);
+    DrainDeferredDestroyTracks(mixer);
 
     while (mixer->all_tracks) {
         MIX_DestroyTrack(mixer->all_tracks);
     }
+    DrainDeferredDestroyTracks(mixer);
 
     while (mixer->all_groups) {
         MIX_DestroyGroup(mixer->all_groups);
@@ -1505,29 +1535,15 @@ static void SDLCALL RemoveTrackFromAllMixerTagLists(void *userdata, SDL_Properti
     }
 }
 
-MIX_Mixer *MIX_GetTrackMixer(MIX_Track *track)
+// This frees a track. The mixer lock must be held, and the caller must have
+//  verified that nothing is still walking a track list or mixing this track.
+// This unlocks the mixer before doing the actual cleanup.
+static void FreeTrack(MIX_Track *track)
 {
-    return CheckTrackParam(track) ? track->mixer : NULL;
-}
-
-void MIX_DestroyTrack(MIX_Track *track)
-{
-    if (!CheckTrackParam(track)) {
-        return;
-    }
-
     MIX_Mixer *mixer = track->mixer;
 
-    LockMixer(mixer);
-
-    // handle the case where someone destroys a track during a mixer callback.  :O
-    //  tracks are not currently reference-counted like MIX_Audio objects are, but
-    //  we'll catch this specific case for now.
-    if (track->currently_inuse) {
-        track->destroy_requested = true;
-        UnlockMixer(mixer);
-        return;
-    }
+    SDL_assert(!track->currently_inuse);
+    SDL_assert(!track->destroy_deferred);
 
     if (track->prev) {
         track->prev->next = track->next;
@@ -1574,6 +1590,106 @@ void MIX_DestroyTrack(MIX_Track *track)
         SDL_CloseIO(track->io);
     }
     SDL_aligned_free(track);
+}
+
+// Take `track` off the mixer's pending-destroy list, if it's on it.
+//  assumes the mixer lock is held.
+static void RemoveDeferredDestroyTrack(MIX_Mixer *mixer, MIX_Track *track)
+{
+    if (track->destroy_deferred) {
+        MIX_Track **pnext = &mixer->deferred_destroy_tracks;
+        while (*pnext) {
+            if (*pnext == track) {
+                *pnext = track->deferred_destroy_next;
+                break;
+            }
+            pnext = &(*pnext)->deferred_destroy_next;
+        }
+        track->destroy_deferred = false;
+        track->deferred_destroy_next = NULL;
+    }
+}
+
+// The app asked to destroy a track, but something might still be walking a
+//  list this track is in, or mixing it; hold off on the actual free until
+//  it's safe. Assumes the mixer lock is held.
+// The caller should call DrainDeferredDestroyTracks() once the walk is done.
+static void DeferDestroyTrack(MIX_Mixer *mixer, MIX_Track *track)
+{
+    if (!track->destroy_deferred) {
+        track->destroy_deferred = true;
+        track->deferred_destroy_next = mixer->deferred_destroy_tracks;
+        mixer->deferred_destroy_tracks = track;
+    }
+}
+
+// Free any tracks whose destruction was deferred. This is a no-op if we're
+//  still in the middle of walking a track list.
+static void DrainDeferredDestroyTracks(MIX_Mixer *mixer)
+{
+    LockMixer(mixer);
+    if (mixer->track_walk_count > 0) {  // someone is still walking a list.
+        UnlockMixer(mixer);
+        return;
+    }
+
+    MIX_Track *track = mixer->deferred_destroy_tracks;
+    mixer->deferred_destroy_tracks = NULL;
+    UnlockMixer(mixer);
+
+    while (track) {
+        MIX_Track *next = track->deferred_destroy_next;
+        track->deferred_destroy_next = NULL;
+
+        LockMixer(mixer);
+        if (track->currently_inuse) {  // a rogue callback left this set; keep it queued and wait for the next drain.
+            track->deferred_destroy_next = mixer->deferred_destroy_tracks;
+            mixer->deferred_destroy_tracks = track;
+            UnlockMixer(mixer);
+        } else {
+            track->destroy_deferred = false;
+            FreeTrack(track);  // this unlocks.
+        }
+
+        track = next;
+    }
+}
+
+MIX_Mixer *MIX_GetTrackMixer(MIX_Track *track)
+{
+    return CheckTrackParam(track) ? track->mixer : NULL;
+}
+
+void MIX_DestroyTrack(MIX_Track *track)
+{
+    if (!CheckTrackParam(track)) {
+        return;
+    }
+
+    MIX_Mixer *mixer = track->mixer;
+
+    LockMixer(mixer);
+
+    // handle the case where someone destroys a track during a mixer callback.  :O
+    //  tracks are not currently reference-counted like MIX_Audio objects are, but
+    //  we'll catch this specific case for now.
+    if (track->currently_inuse) {
+        track->destroy_requested = true;
+        UnlockMixer(mixer);
+        return;
+    }
+
+    // If we're walking a track list, the track we're walking might be about
+    //  to be freed. Queue the destroy for when it's safe to actually free it.
+    //  (It may already be queued, in which case this is a no-op.)
+    if (mixer->track_walk_count > 0) {
+        DeferDestroyTrack(mixer, track);
+        UnlockMixer(mixer);
+        return;
+    }
+
+    RemoveDeferredDestroyTrack(mixer, track);
+    FreeTrack(track);  // this unlocks the mixer.
 }
 
 SDL_PropertiesID MIX_GetTrackProperties(MIX_Track *track)
@@ -2402,6 +2518,15 @@ bool MIX_PlayAudio(MIX_Mixer *mixer, MIX_Audio *audio)
 static void StopTrack(MIX_Track *track, Sint64 fade_out_frames)
 {
     LockTrack(track);
+
+    // If the app already destroyed this track (perhaps from another track's
+    //  stopped callback while we walk a list of them), it's about to be freed;
+    //  don't stop it and risk firing its stopped callback a second time.
+    if (IsTrackDying(track)) {
+        UnlockTrack(track);
+        return;
+    }
+
     if (track->state != MIX_STATE_STOPPED) {
         if (fade_out_frames <= 0) {  // stop immediately.
             if (track->internal_stream) {
@@ -2420,7 +2545,7 @@ static void StopTrack(MIX_Track *track, Sint64 fade_out_frames)
     UnlockTrack(track);
 
     if (track->destroy_requested) {  // callback asked to destroy the track while we were still touching it.
-        MIX_DestroyTrack(track);  // actually kill it now.
+        MIX_DestroyTrack(track);  // this defers the free if a track list is being walked, but the track is out of the mix now.
     }
 }
 
@@ -2442,6 +2567,9 @@ bool MIX_StopAllTracks(MIX_Mixer *mixer, Sint64 fade_out_ms)
 
     LockMixer(mixer);  // lock the mixer so all tracks stop at the same time.
 
+    // A stopped callback is allowed to destroy its track, which would unlink
+    //  it from the list we're walking. Defer any such frees until we're done.
+    mixer->track_walk_count++;
     for (MIX_Track *track = mixer->all_tracks; track != NULL; track = track->next) {
         Sint64 fade_out_frames = MIX_TrackMSToFrames(track, fade_out_ms);
         if (fade_out_frames < 0) {
@@ -2449,8 +2577,11 @@ bool MIX_StopAllTracks(MIX_Mixer *mixer, Sint64 fade_out_ms)
         }
         StopTrack(track, (fade_out_ms > 0) ? fade_out_frames : -1);
     }
+    mixer->track_walk_count--;
 
     UnlockMixer(mixer);
+
+    DrainDeferredDestroyTracks(mixer);
 
     return true;
 }
@@ -2468,6 +2599,13 @@ bool MIX_StopTag(MIX_Mixer *mixer, const char *tag, Sint64 fade_out_ms)
 
     SDL_LockRWLockForReading(list->rwlock);
 
+    // A stopped callback is allowed to destroy its track. Defer any such frees
+    //  until we're done here; freeing a track has to take this tag list's write
+    //  lock, which we can't do while holding a read lock.
+    LockMixer(mixer);
+    mixer->track_walk_count++;
+    UnlockMixer(mixer);
+
     const size_t total = list->num_tracks;
     for (size_t i = 0; i < total; i++) {
         Sint64 fade_out_frames = MIX_TrackMSToFrames(list->tracks[i], fade_out_ms);
@@ -2478,6 +2616,12 @@ bool MIX_StopTag(MIX_Mixer *mixer, const char *tag, Sint64 fade_out_ms)
     }
 
     SDL_UnlockRWLock(list->rwlock);
+
+    LockMixer(mixer);
+    mixer->track_walk_count--;
+    UnlockMixer(mixer);
+
+    DrainDeferredDestroyTracks(mixer);
 
     return true;
 }
