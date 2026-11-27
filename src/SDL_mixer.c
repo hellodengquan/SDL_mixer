@@ -2386,17 +2386,29 @@ bool MIX_PlayAudio(MIX_Mixer *mixer, MIX_Audio *audio)
         track->fire_and_forget = true;
     }
 
+    // On any failure from here, put the track back in the fire-and-forget pool,
+    //  so a failed attempt doesn't permanently eat a track. The track is still
+    //  stopped at this point (MIX_SetTrackAudio doesn't change the state, and
+    //  MIX_PlayTrack only fails before it sets the state to MIX_STATE_PLAYING),
+    //  so it's safe to reuse for a later sound.
     if (!MIX_SetTrackAudio(track, audio)) {
-        // !!! FIXME: put the track back in the fire/forget pool.
+        LockMixer(mixer);
+        track->fire_and_forget_next = mixer->fire_and_forget_pool;
+        mixer->fire_and_forget_pool = track;
+        UnlockMixer(mixer);
         return false;
     }
 
-    const bool retval = MIX_PlayTrack(track, 0);
+    if (!MIX_PlayTrack(track, 0)) {
+        MIX_SetTrackAudio(track, NULL);  // don't hold a reference to the audio while sitting in the pool.
+        LockMixer(mixer);
+        track->fire_and_forget_next = mixer->fire_and_forget_pool;
+        mixer->fire_and_forget_pool = track;
+        UnlockMixer(mixer);
+        return false;
+    }
 
-    // !!! FIXME: MIX_PlayTrack should only fail for things we already validated here...but if this assertion fires, we need to put this track back in the fire/forget pool.
-    SDL_assert(retval);
-
-    return retval;
+    return true;
 }
 
 static void StopTrack(MIX_Track *track, Sint64 fade_out_frames)
