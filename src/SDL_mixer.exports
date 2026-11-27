@@ -93,4 +93,5 @@ _MIX_GetMixerFrequencyRatio
 _MIX_LoadAudioNoCopy
 _MIX_LockMixer
 _MIX_UnlockMixer
+_MIX_SetMixerAudioDevice
 # extra symbols go here (don't modify this line)

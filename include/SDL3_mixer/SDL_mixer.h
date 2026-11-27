@@ -413,6 +413,42 @@ extern SDL_DECLSPEC const char * SDLCALL MIX_GetAudioDecoder(int index);
 extern SDL_DECLSPEC MIX_Mixer * SDLCALL MIX_CreateMixerDevice(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec);
 
 /**
+ * Change the audio device a mixer is playing through.
+ *
+ * This moves a mixer that was created with MIX_CreateMixerDevice() onto a
+ * different playback device, without interrupting what is playing. All tracks,
+ * groups and mix callbacks keep serving the same playthrough, and playback
+ * positions stay continuous--only the device rendering the mix changes.
+ *
+ * If the new device uses a different channel layout (for example, moving from
+ * stereo headphones to surround speakers), positional audio is re-rendered for
+ * the new device's layout automatically.
+ *
+ * The destination device is opened and made ready before the current device is
+ * touched. If the new device cannot be opened or bound, this function fails and
+ * the mixer keeps playing unchanged through its original device. On a
+ * successful switch, the previous device is closed, so at any given moment the
+ * mix is only ever playing through a single device.
+ *
+ * This function can not be used with a mixer created with MIX_CreateMixer(),
+ * since those mixers render to memory rather than to a device.
+ *
+ * \param mixer the mixer to move onto a new device.
+ * \param devid the device to open for playback, or
+ *              SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK for the default.
+ * \returns true on success or false on failure; call SDL_GetError() for more
+ *          information. On failure the mixer remains attached to its original
+ *          device.
+ *
+ * \threadsafety This function should only be called on the main thread.
+ *
+ * \since This function is available since SDL_mixer 3.0.0.
+ *
+ * \sa MIX_CreateMixerDevice
+ */
+extern SDL_DECLSPEC bool SDLCALL MIX_SetMixerAudioDevice(MIX_Mixer *mixer, SDL_AudioDeviceID devid);
+
+/**
  * Create a mixer that generates audio to a memory buffer.
  *
  * Usually you want MIX_CreateMixerDevice() instead of this function. The

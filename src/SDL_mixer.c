@@ -185,6 +185,33 @@ static bool SetTrackOutputStreamFormat(MIX_Track *track, const SDL_AudioSpec *sp
     return retval;
 }
 
+// Reconcile the mixer and all of its tracks with the output stream's current device format. The stream
+// currently in mixer->output_stream must be locked by the caller (via SDL_LockAudioStream, or the
+// LockMixer helper when that stream is still the one the pointer names). This is shared by the
+// device-format-changed event watcher and by MIX_SetMixerAudioDevice, since both can move the mixer
+// onto hardware with a different channel layout.
+static void UpdateMixerOutputFormat(MIX_Mixer *mixer)
+{
+    if (!SDL_GetAudioStreamFormat(mixer->output_stream, NULL, &mixer->spec)) {
+        return;
+    }
+
+    mixer->spec.format = SDL_AUDIO_F32;
+    if (!SDL_SetAudioStreamFormat(mixer->output_stream, &mixer->spec, NULL)) {
+        return;
+    }
+
+    MIX_VBAP2D_Init(&mixer->vbap2d, mixer->spec.channels);  // deal with channel count changing.
+    for (MIX_Track *track = mixer->all_tracks; track; track = track->next) {
+        LockTrack(track);
+        SetTrackOutputStreamFormat(track, NULL);   // input is from internal_stream, output is to mixer->output_stream (or, if spatializing, to mixer->output_stream but mono).
+        if (track->spatialization_mode == MIX_SPATIALIZATION_3D) {  // deal with channel count changing.
+            MIX_Spatialize(&track->mixer->vbap2d, track->position3d, track->spatialization_panning, track->spatialization_speakers);
+        }
+        UnlockTrack(track);
+    }
+}
+
 // catch events to see if output device format has changed. This can let us move to/from surround sound support on the fly, not to mention spend less time doing unnecessary conversions.
 static bool SDLCALL AudioDeviceChangeEventWatcher(void *userdata, SDL_Event *event)
 {
@@ -198,23 +225,7 @@ static bool SDLCALL AudioDeviceChangeEventWatcher(void *userdata, SDL_Event *eve
     }
 
     LockMixer(mixer);
-
-    // adjust all our output streams to the new format.
-    if (SDL_GetAudioStreamFormat(mixer->output_stream, NULL, &mixer->spec)) {
-        mixer->spec.format = SDL_AUDIO_F32;
-        if (SDL_SetAudioStreamFormat(mixer->output_stream, &mixer->spec, NULL)) {
-            MIX_VBAP2D_Init(&mixer->vbap2d, mixer->spec.channels);  // deal with channel count changing.
-            for (MIX_Track *track = mixer->all_tracks; track; track = track->next) {
-                LockTrack(track);
-                SetTrackOutputStreamFormat(track, NULL);   // input is from internal_stream, output is to mixer->output_stream (or, if spatializing, to mixer->output_stream but mono).
-                if (track->spatialization_mode == MIX_SPATIALIZATION_3D) {  // deal with channel count changing.
-                    MIX_Spatialize(&track->mixer->vbap2d, track->position3d, track->spatialization_panning, track->spatialization_speakers);
-                }
-                UnlockTrack(track);
-            }
-        }
-    }
-
+    UpdateMixerOutputFormat(mixer);
     UnlockMixer(mixer);
     return true;
 }
@@ -854,6 +865,49 @@ MIX_Mixer *MIX_CreateMixer(const SDL_AudioSpec *spec)
     return CreateMixer(stream);
 }
 
+// Open a logical audio device and an independently-owned stream for it, in the requested format.
+// Unlike SDL_OpenAudioDeviceStream(), this keeps the device and the stream as separate objects, so the
+// stream can be unbound and the device closed on its own later (which MIX_SetMixerAudioDevice relies on).
+// When `bind` is true the stream is bound to the device immediately. During a device switch it is false,
+// so the stream stays unbound until the mixer is locked and the old stream has been detached; this keeps
+// the old and new device from ever rendering the same mix at the same time.
+// On success, both *device and *stream are written; on failure everything opened is cleaned up again.
+static bool OpenMixerDeviceStream(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec, bool bind, SDL_AudioDeviceID *device, SDL_AudioStream **stream)
+{
+    *device = SDL_OpenAudioDevice(devid, spec);
+    if (*device == 0) {
+        return false;
+    }
+
+    // Match what MIX_CreateMixerDevice() historically requested: our side of the stream follows the
+    // requested spec, and binding adjusts the device-facing end to the hardware's actual format.
+    *stream = SDL_CreateAudioStream(spec, spec);
+    if (!*stream) {
+        SDL_CloseAudioDevice(*device);
+        *device = 0;
+        return false;
+    }
+
+    // This stream is explicitly managed (bound/unbound/destroyed by the mixer), so it must not be
+    // destroyed out from under us during SDL_Quit().
+    SDL_SetBooleanProperty(SDL_GetAudioStreamProperties(*stream), SDL_PROP_AUDIOSTREAM_AUTO_CLEANUP_BOOLEAN, false);
+
+    if (bind && !SDL_BindAudioStream(*device, *stream)) {
+        SDL_DestroyAudioStream(*stream);
+        SDL_CloseAudioDevice(*device);
+        *stream = NULL;
+        *device = 0;
+        return false;
+    }
+
+    // Hand back a paused device, matching the semantics of SDL_OpenAudioDeviceStream(): nothing flows
+    // until the caller has finished wiring the stream up and resumes it explicitly. During a switch this
+    // also keeps the new device thread idle until the old stream has been detached.
+    SDL_PauseAudioDevice(*device);
+
+    return true;
+}
+
 MIX_Mixer *MIX_CreateMixerDevice(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec)
 {
     if (!CheckInitialized()) {
@@ -862,16 +916,105 @@ MIX_Mixer *MIX_CreateMixerDevice(SDL_AudioDeviceID devid, const SDL_AudioSpec *s
         return NULL;
     }
 
-    MIX_Mixer *mixer = CreateMixer(SDL_OpenAudioDeviceStream(devid, spec, NULL, NULL));
-    if (!mixer) {
+    SDL_AudioDeviceID device = 0;
+    SDL_AudioStream *stream = NULL;
+    if (!OpenMixerDeviceStream(devid, spec, true, &device, &stream)) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
-    } else {
-        mixer->device_id = SDL_GetAudioStreamDevice(mixer->output_stream);
-        SDL_AddEventWatch(AudioDeviceChangeEventWatcher, mixer);
-        SDL_ResumeAudioStreamDevice(mixer->output_stream);
+        return NULL;
     }
 
+    MIX_Mixer *mixer = CreateMixer(stream);
+    if (!mixer) {
+        SDL_DestroyAudioStream(stream);  // unbind first...
+        SDL_CloseAudioDevice(device);
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return NULL;
+    }
+
+    mixer->device_id = device;
+    SDL_AddEventWatch(AudioDeviceChangeEventWatcher, mixer);
+
+    // Devices opened through SDL_OpenAudioDevice() start unpaused, but make sure audio is flowing in
+    // case a backend defaulted otherwise; resuming an unpaused device is a legal no-op.
+    SDL_ResumeAudioDevice(device);
+
     return mixer;
+}
+
+bool MIX_SetMixerAudioDevice(MIX_Mixer *mixer, SDL_AudioDeviceID devid)
+{
+    if (!CheckMixerParam(mixer)) {
+        return false;
+    } else if (!mixer->device_id) {
+        return SDL_SetError("Can't change the audio device of a MIX_Mixer from MIX_CreateMixer");
+    }
+
+    // Open the destination first, without touching the running mixer. The device comes back paused and
+    // the stream is created but left unbound for now, so the new device can't pull any data during the
+    // swap. If anything fails here, the current device and stream are completely undisturbed and keep
+    // producing the original mix.
+    SDL_AudioDeviceID new_device = 0;
+    SDL_AudioStream *new_stream = NULL;
+    if (!OpenMixerDeviceStream(devid, &mixer->spec, false, &new_device, &new_stream)) {
+        return false;  // SDL_GetError() was set by the failing call.
+    }
+
+    // Lock the stream that is currently producing sound. The lock has to be balanced on this exact
+    // stream object: mixer->output_stream is repointed to the new stream below, so the LockMixer/
+    // UnlockMixer helpers (which follow that pointer) cannot be used here. Holding it stops the old
+    // device thread from running the mix callback while bindings and mixer state are being changed.
+    SDL_AudioStream *old_stream = mixer->output_stream;
+    const SDL_AudioDeviceID old_device = mixer->device_id;
+    SDL_LockAudioStream(old_stream);
+
+    // Carry the mixer-wide playback tuning and the mix-generating callback onto the new stream, so the
+    // same playthrough continues with identical settings once it is bound.
+    SDL_SetAudioStreamFrequencyRatio(new_stream, SDL_GetAudioStreamFrequencyRatio(old_stream));
+    SDL_SetAudioStreamGetCallback(new_stream, MixerCallback, mixer);
+
+    // Cut the old device off before the new one starts: at every instant only one device is playing
+    // this mix, so there is no doubled output and no overlap between the two devices. The new device is
+    // still paused, so binding it does not start any audio thread activity yet.
+    SDL_UnbindAudioStream(old_stream);
+    if (!SDL_BindAudioStream(new_device, new_stream)) {
+        // The new device refused the stream. Re-attach the old one and leave the whole mixer as it was.
+        char error[256];
+        SDL_strlcpy(error, SDL_GetError(), sizeof (error));
+        SDL_ClearError();
+        if (!SDL_BindAudioStream(old_device, old_stream)) {
+            SDL_SetError("Failed to switch audio device (%s) and couldn't restore the original device (%s)", error, SDL_GetError());
+        } else {
+            SDL_SetError("%s", error);
+        }
+        SDL_DestroyAudioStream(new_stream);
+        SDL_CloseAudioDevice(new_device);  // closes the paused device without touching the mixer.
+        SDL_UnlockAudioStream(old_stream);  // balance the lock taken above on the same stream.
+        return false;
+    }
+
+    // Commit the swap. Tracks, groups, callbacks and decode positions all live on the mixer, not the
+    // stream, so they keep serving the exact same playthrough; only the endpoint that renders it changes.
+    mixer->output_stream = new_stream;
+    mixer->device_id = new_device;
+    SDL_SetNumberProperty(mixer->props, MIX_PROP_MIXER_DEVICE_NUMBER, new_device);
+
+    // Now that the new stream is bound, its device-facing format reflects the actual hardware. Reconcile
+    // the mixer (and every track's output stream/VBAP layout) with it, so positional audio is rendered to
+    // the new device's channel layout.
+    UpdateMixerOutputFormat(mixer);
+
+    // Balance the lock on the same (old) stream object it was taken on, before it is destroyed.
+    SDL_UnlockAudioStream(old_stream);
+
+    // The old stream is fully detached now; its pending buffered mix is discarded with it rather than
+    // ever reaching two devices. Closing the old device after unbinding guarantees a single endpoint.
+    SDL_DestroyAudioStream(old_stream);
+    SDL_CloseAudioDevice(old_device);
+
+    // Everything is consistent and unlocked; let the new device start pulling the mix.
+    SDL_ResumeAudioDevice(new_device);
+
+    return true;
 }
 
 void MIX_DestroyMixer(MIX_Mixer *mixer)
@@ -901,16 +1044,21 @@ void MIX_DestroyMixer(MIX_Mixer *mixer)
         MIX_DestroyGroup(mixer->all_groups);
     }
 
-    if (mixer->device_id) {
+    const SDL_AudioDeviceID device_id = mixer->device_id;
+
+    if (device_id) {
         SDL_RemoveEventWatch(AudioDeviceChangeEventWatcher, mixer);
     }
 
+    // Destroying the stream unbinds it from the device. The device itself is owned separately and has
+    // to be closed explicitly (it was opened with SDL_OpenAudioDevice, not SDL_OpenAudioDeviceStream).
     SDL_DestroyAudioStream(mixer->output_stream);
     SDL_DestroyProperties(mixer->track_tags);
     SDL_DestroyProperties(mixer->props);
     SDL_free(mixer->mix_buffer);
 
-    if (mixer->device_id) {
+    if (device_id) {
+        SDL_CloseAudioDevice(device_id);
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
 
