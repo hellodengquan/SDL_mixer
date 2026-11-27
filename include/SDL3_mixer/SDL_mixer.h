@@ -767,9 +767,44 @@ extern SDL_DECLSPEC MIX_Audio * SDLCALL MIX_LoadAudioNoCopy(MIX_Mixer *mixer, co
  *   have. This audio can still be looped at playback time via MIX_Track loop
  *   settings, regardless of this setting. Default false.
  * - `MIX_PROP_AUDIO_DECODER_STRING`: the name of the decoder to use for this
- *   data. Optional. If not specified, SDL_mixer will examine the data and
- *   choose the best decoder. These names are the same returned from
- *   MIX_GetAudioDecoder().
+ *   data. Optional. These names are the same returned from
+ *   MIX_GetAudioDecoder(). If specified, this is a strict choice: only this
+ *   decoder is tried, and loading fails if it can't handle the data. It is an
+ *   error to name a decoder that is also in
+ *   `MIX_PROP_AUDIO_LOAD_DISABLED_DECODERS_STRING`. If not specified,
+ *   SDL_mixer will examine the data and choose a decoder, as described by
+ *   `MIX_PROP_AUDIO_LOAD_PREFERRED_DECODERS_STRING`.
+ * - `MIX_PROP_AUDIO_LOAD_PREFERRED_DECODERS_STRING`: a comma-separated list of
+ *   decoder names, in the order they should be tried. Optional; ignored if
+ *   `MIX_PROP_AUDIO_DECODER_STRING` is specified. Each decoder that is
+ *   available and not disabled is tried in the listed order; if none of them
+ *   can handle the data, the remaining available decoders are tried in
+ *   SDL_mixer's default order, and loading only fails if all of them fail.
+ *   This lets a distribution express a policy like "prefer the internal
+ *   decoder, but keep the external library as a fallback" for a whole
+ *   application without forcing every load to a single implementation.
+ * - `MIX_PROP_AUDIO_LOAD_DISABLED_DECODERS_STRING`: a comma-separated list of
+ *   decoder names that must not be used for this load. Optional. These
+ *   decoders are skipped wherever they appear in the order decoders are
+ *   tried, including when named by `MIX_PROP_AUDIO_DECODER_STRING` (which is
+ *   then an error). This can be used to, say, keep a decoder that has a known
+ *   problem away from untrusted data without disabling it globally.
+ *
+ * Both decoder name lists accept commas or semicolons as separators, and
+ * ignore surrounding whitespace and empty entries, so a list can also be read
+ * from a configuration file or environment variable more or less as-is.
+ * Names are matched case-insensitively, and unrecognized names in these lists
+ * are ignored. Listing a decoder as preferred arranges the order decoders are
+ * tried in, but doesn't force it onto data it would refuse on its own: a few
+ * decoders, like RAW and SINEWAVE, only offer themselves when asked for by
+ * `MIX_PROP_AUDIO_DECODER_STRING` directly.
+ *
+ * When an attempt at decoding fails, nothing that decoder wrote is kept: the
+ * next candidate starts from the same pristine state (metadata properties,
+ * format, etc). On success, the `MIX_PROP_AUDIO_DECODER_STRING` property of
+ * the new MIX_Audio reports the decoder that actually opened the data, and the
+ * audio format and metadata are the ones that decoder found, regardless of
+ * how many candidates were tried before it.
  *
  * Specific decoders might accept additional custom properties, such as where
  * to find soundfonts for MIDI playback, etc.
@@ -796,6 +831,8 @@ extern SDL_DECLSPEC MIX_Audio * SDLCALL MIX_LoadAudioWithProperties(SDL_Properti
 #define MIX_PROP_AUDIO_LOAD_SKIP_METADATA_TAGS_BOOLEAN "SDL_mixer.audio.load.skip_metadata_tags"
 #define MIX_PROP_AUDIO_LOAD_IGNORE_LOOPS_BOOLEAN "SDL_mixer.audio.load.ignore_loops"
 #define MIX_PROP_AUDIO_DECODER_STRING "SDL_mixer.audio.decoder"
+#define MIX_PROP_AUDIO_LOAD_PREFERRED_DECODERS_STRING "SDL_mixer.audio.load.preferred_decoders"
+#define MIX_PROP_AUDIO_LOAD_DISABLED_DECODERS_STRING "SDL_mixer.audio.load.disabled_decoders"
 
 /**
  * Load raw PCM data from an SDL_IOStream.

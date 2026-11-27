@@ -146,7 +146,10 @@ static void showtags(MIX_Track *track, const char *when)
 
 static void print_usage(const char *argv0)
 {
-        SDL_Log("USAGE: %s [--decoder DECODER] <file_to_play1> [file_to_play2]", argv0);
+        SDL_Log("USAGE: %s [--decoder DECODER] [--preferred-decoder DECODERS] [--disabled-decoder DECODERS] <file_to_play1> [file_to_play2]", argv0);
+        SDL_Log("  --decoder           use only this decoder (load fails if it can't handle the data)");
+        SDL_Log("  --preferred-decoder comma-separated decoder names to try first, in order");
+        SDL_Log("  --disabled-decoder  comma-separated decoder names that must not be used");
 }
 
 SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
@@ -156,6 +159,8 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
     const SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, 48000 };
 #endif
     const char *decoder = NULL;
+    const char *preferred_decoders = NULL;
+    const char *disabled_decoders = NULL;
     const char *filenames[2] = { 0 };
     bool accept_optionals = true;
 
@@ -167,6 +172,12 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
                 return SDL_APP_SUCCESS;
             } else if (SDL_strcmp(argv[i], "--decoder") == 0 && i + 1 < argc) {
                 decoder = argv[i+1];
+                consumed = 2;
+            } else if (SDL_strcmp(argv[i], "--preferred-decoder") == 0 && i + 1 < argc) {
+                preferred_decoders = argv[i+1];
+                consumed = 2;
+            } else if (SDL_strcmp(argv[i], "--disabled-decoder") == 0 && i + 1 < argc) {
+                disabled_decoders = argv[i+1];
                 consumed = 2;
             } else if (SDL_strcmp(argv[i], "--") == 0) {
                 accept_optionals = false;
@@ -247,6 +258,12 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
         if (decoder) {
             SDL_SetStringProperty(props, MIX_PROP_AUDIO_DECODER_STRING, decoder);
         }
+        if (preferred_decoders) {
+            SDL_SetStringProperty(props, MIX_PROP_AUDIO_LOAD_PREFERRED_DECODERS_STRING, preferred_decoders);
+        }
+        if (disabled_decoders) {
+            SDL_SetStringProperty(props, MIX_PROP_AUDIO_LOAD_DISABLED_DECODERS_STRING, disabled_decoders);
+        }
         audio = MIX_LoadAudioWithProperties(props);
         SDL_DestroyProperties(props);
     }
@@ -268,7 +285,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char *argv[])
 
     SDL_AudioSpec audiospec;
     MIX_GetAudioFormat(audio, &audiospec);
-    SDL_Log("%s: %s, %d channel%s, %d freq", audiofname, SDL_GetAudioFormatName(audiospec.format), audiospec.channels, (audiospec.channels == 1) ? "" : "s", audiospec.freq);
+    SDL_Log("%s: %s, %d channel%s, %d freq, decoded by %s", audiofname, SDL_GetAudioFormatName(audiospec.format), audiospec.channels, (audiospec.channels == 1) ? "" : "s", audiospec.freq, SDL_GetStringProperty(MIX_GetAudioProperties(audio), MIX_PROP_AUDIO_DECODER_STRING, "?"));
 
     SDL_Log("%s metadata:", audiofname);
     SDL_PropertiesID props = MIX_GetAudioProperties(audio);

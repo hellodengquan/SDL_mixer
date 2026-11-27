@@ -956,25 +956,229 @@ void MIX_UnlockMixer(MIX_Mixer *mixer)
     }
 }
 
+// Trim leading and trailing whitespace from a decoder name. Returns false if nothing is left.
+static bool TrimDecoderName(const char *str, const char **name, size_t *namelen)
+{
+    if (!str) {
+        return false;
+    }
+
+    while (*str && SDL_isspace((unsigned char) *str)) {
+        str++;
+    }
+
+    const char *end = str + SDL_strlen(str);
+    while ((end > str) && SDL_isspace((unsigned char) end[-1])) {
+        end--;
+    }
+
+    *name = str;
+    *namelen = (size_t) (end - str);
+    return (*namelen > 0);
+}
+
+// Pull the next whitespace-trimmed name out of a comma- (or semicolon-) separated list.
+// Returns false when the list is exhausted. `*list` is advanced past the name.
+static bool NextDecoderName(const char **list, const char **name, size_t *namelen)
+{
+    const char *ptr = *list;
+    if (!ptr) {
+        return false;
+    }
+
+    while (true) {
+        while (*ptr && ((*ptr == ',') || (*ptr == ';') || SDL_isspace((unsigned char) *ptr))) {
+            ptr++;
+        }
+
+        if (!*ptr) {
+            *list = NULL;
+            return false;
+        }
+
+        const char *start = ptr;
+        while (*ptr && (*ptr != ',') && (*ptr != ';')) {
+            ptr++;
+        }
+
+        const char *end = ptr;
+        while ((end > start) && SDL_isspace((unsigned char) end[-1])) {
+            end--;
+        }
+
+        *list = ptr;
+        if (end > start) {  // skip empty entries, like "A,,B".
+            *name = start;
+            *namelen = (size_t) (end - start);
+            return true;
+        }
+    }
+}
+
+static bool DecoderNameMatches(const char *decoder_name, size_t decoder_namelen, const char *name, size_t namelen)
+{
+    return (decoder_namelen == namelen) && (SDL_strncasecmp(decoder_name, name, namelen) == 0);
+}
+
+// Same as DecoderNameMatches, but the decoder name is a normal C string (from a MIX_Decoder).
+static bool DecoderNameEquals(const char *decoder_name, const char *name, size_t namelen)
+{
+    return DecoderNameMatches(decoder_name, SDL_strlen(decoder_name), name, namelen);
+}
+
+static bool DecoderListContains(const char *list, const char *decoder_name)
+{
+    const char *ptr = list;
+    const char *name = NULL;
+    size_t namelen = 0;
+    while (NextDecoderName(&ptr, &name, &namelen)) {
+        if (DecoderNameEquals(decoder_name, name, namelen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void AppendDecoder(const MIX_Decoder **order, int *num_order, const MIX_Decoder *decoder)
+{
+    for (int i = 0; i < *num_order; i++) {
+        if (order[i] == decoder) {
+            return;  // already listed.
+        }
+    }
+    order[(*num_order)++] = decoder;
+}
+
 static const MIX_Decoder *PrepareDecoder(SDL_IOStream *io, MIX_Audio *audio)
 {
-    const char *decoder_name = SDL_GetStringProperty(audio->props, MIX_PROP_AUDIO_DECODER_STRING, NULL);
+    const char *requested = SDL_GetStringProperty(audio->props, MIX_PROP_AUDIO_DECODER_STRING, NULL);
+    const char *preferred_list = SDL_GetStringProperty(audio->props, MIX_PROP_AUDIO_LOAD_PREFERRED_DECODERS_STRING, NULL);
+    const char *disabled_list = SDL_GetStringProperty(audio->props, MIX_PROP_AUDIO_LOAD_DISABLED_DECODERS_STRING, NULL);
+    const char *decoder_name = NULL;
+    size_t decoder_namelen = 0;
+    const MIX_Decoder *order[SDL_arraysize(decoders)];
+    int num_order = 0;
+
+    if (requested && !TrimDecoderName(requested, &decoder_name, &decoder_namelen)) {
+        // An empty/whitespace-only explicit request is still an explicit request; don't silently auto-detect.
+        SDL_SetError("No audio decoder name specified in " MIX_PROP_AUDIO_DECODER_STRING);
+        return NULL;
+    } else if (requested) {
+        // An explicit decoder request is a strict choice: nothing else is tried, and failure to open with it is
+        //  failure to load. This is the original behavior, and apps rely on it (some decoders only run when
+        //  they are explicitly requested).
+        if (DecoderListContains(disabled_list, decoder_name)) {
+            SDL_SetError("The explicitly requested decoder '%.*s' is disabled for this load", (int) decoder_namelen, decoder_name);
+            return NULL;
+        }
+        for (int i = 0; i < num_available_decoders; i++) {
+            if (DecoderNameMatches(available_decoders[i]->name, SDL_strlen(available_decoders[i]->name), decoder_name, decoder_namelen)) {
+                AppendDecoder(order, &num_order, available_decoders[i]);
+                break;
+            }
+        }
+        if (num_order == 0) {
+            SDL_SetError("Audio decoder '%.*s' is not available", (int) decoder_namelen, decoder_name);
+            return NULL;
+        }
+    } else {
+        // Try the caller's candidates first, in the order they were listed...
+        const char *ptr = preferred_list;
+        const char *name = NULL;
+        size_t namelen = 0;
+        while (NextDecoderName(&ptr, &name, &namelen)) {
+            for (int i = 0; i < num_available_decoders; i++) {
+                const MIX_Decoder *decoder = available_decoders[i];
+                if (DecoderNameEquals(decoder->name, name, namelen) && !DecoderListContains(disabled_list, decoder->name)) {
+                    AppendDecoder(order, &num_order, decoder);
+                    break;
+                }
+            }
+        }
+
+        // ...then everything else the caller didn't disable, in the usual order.
+        for (int i = 0; i < num_available_decoders; i++) {
+            const MIX_Decoder *decoder = available_decoders[i];
+            if (!DecoderListContains(disabled_list, decoder->name)) {
+                AppendDecoder(order, &num_order, decoder);
+            }
+        }
+
+        if (num_order == 0) {
+            SDL_SetError("All available audio decoders are disabled for this load");
+            return NULL;
+        }
+    }
 
     SDL_AudioSpec original_spec;
     SDL_copyp(&original_spec, &audio->spec);
 
-    for (int i = 0; i < num_available_decoders; i++) {
-        const MIX_Decoder *decoder = available_decoders[i];
-        if (!decoder_name || (SDL_strcasecmp(decoder->name, decoder_name) == 0)) {
-            if (decoder->init_audio(io, &audio->spec, audio->props, &audio->duration_frames, &audio->decoder_userdata)) {
-                audio->decoder = decoder;
-                return decoder;
-            } else if (SDL_SeekIO(io, 0, SDL_IO_SEEK_SET) < 0) {   // note this seeks to offset 0, because we're using an IoClamp.
-                SDL_SetError("Can't seek in stream to find proper decoder");
-                return NULL;
+    // A failed decoder can leave metadata (etc) in the properties before giving up, so keep a pristine copy to restore
+    //  from before trying the next candidate. That way each candidate starts with exactly what the caller asked for,
+    //  and the finished MIX_Audio only holds what the decoder that actually succeeded put there.
+    SDL_PropertiesID pristine_props = 0;
+    if (num_order > 1) {
+        pristine_props = SDL_CreateProperties();
+        if (!pristine_props || !SDL_CopyProperties(audio->props, pristine_props)) {
+            if (pristine_props) {
+                SDL_DestroyProperties(pristine_props);
             }
-            SDL_copyp(&audio->spec, &original_spec);  // reset this, in case init_audio changed it and then failed.
+            return NULL;
         }
+    }
+
+    // Every candidate must read the same, complete audio data, no matter how much the previous one consumed before
+    //  deciding it couldn't handle it. (With an IoClamp, this position is zero, which is the start of the audio data.)
+    Sint64 start_pos = 0;
+    if (io) {
+        start_pos = SDL_TellIO(io);
+        if (start_pos < 0) {
+            start_pos = 0;
+        }
+    }
+
+    for (int i = 0; i < num_order; i++) {
+        const MIX_Decoder *decoder = order[i];
+
+        Sint64 duration_frames = audio->duration_frames;
+        void *audio_userdata = NULL;
+        SDL_ClearError();  // don't leave the previous candidate's error message behind if this one succeeds.
+        if (decoder->init_audio(io, &audio->spec, audio->props, &duration_frames, &audio_userdata)) {
+            if (pristine_props) {
+                SDL_DestroyProperties(pristine_props);
+            }
+            audio->duration_frames = duration_frames;
+            audio->decoder_userdata = audio_userdata;
+            audio->decoder = decoder;
+            return decoder;
+        }
+
+        SDL_copyp(&audio->spec, &original_spec);  // reset this, in case init_audio changed it and then failed.
+        if (pristine_props) {  // throw away anything the failed attempt wrote to the properties, before the next one runs.
+            SDL_PropertiesID newprops = SDL_CreateProperties();
+            if (!newprops || !SDL_CopyProperties(pristine_props, newprops)) {
+                if (newprops) {
+                    SDL_DestroyProperties(newprops);
+                }
+                SDL_DestroyProperties(pristine_props);
+                return NULL;  // audio->props is still valid; the caller will clean it up.
+            }
+            SDL_DestroyProperties(audio->props);
+            audio->props = newprops;
+        }
+
+        // rewind to the start of the audio data, so the next candidate sees all of it again.
+        if (io && (SDL_SeekIO(io, start_pos, SDL_IO_SEEK_SET) < 0)) {
+            if (pristine_props) {
+                SDL_DestroyProperties(pristine_props);
+            }
+            SDL_SetError("Can't seek in stream to find proper decoder");
+            return NULL;
+        }
+    }
+
+    if (pristine_props) {
+        SDL_DestroyProperties(pristine_props);
     }
 
     SDL_SetError("Audio data is in unknown/unsupported/corrupt format");
